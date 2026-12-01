@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-11-23T12:45:10.615Z",
-  "commit": "b097f7396529d8b5d53d0da888106ec0a6104d7c",
+  "generatedAt": "2026-12-01T13:26:19.589Z",
+  "commit": "8ac0e14d079949119e2d215e4475c4c7adf1cdc3",
   "lighthouse": {
     "performance": 1,
     "accessibility": 0.96,
@@ -97,12 +97,21 @@
         "bestPractices": 1,
         "seo": 1
       }
+    },
+    {
+      "date": "2026-12-01",
+      "scores": {
+        "performance": 1,
+        "accessibility": 0.96,
+        "bestPractices": 1,
+        "seo": 1
+      }
     }
   ],
   "tests": {
     "unit": {
-      "total": 366,
-      "passed": 366
+      "total": 372,
+      "passed": 372
     },
     "e2e": {
       "total": 175,
@@ -110,8 +119,8 @@
     }
   },
   "repo": {
-    "pagesGenerated": 95,
-    "bundleKb": 51,
+    "pagesGenerated": 98,
+    "bundleKb": 52,
     "deps": {
       "prod": 2,
       "dev": 6
