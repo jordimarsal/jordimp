@@ -100,6 +100,13 @@ function holdSplash(page: Page): Promise<void> {
 const STUB_ROUTE = /\/(writing\/rag-eval-gate|contact)\/$/;
 const STUB_TARGET = /\/(blog\/rag-eval-gate|departments\/front-desk)\/$/;
 
+// The FleetPanel's live endpoint (homelab, outside the build), the origin that
+// identifies its noise, and the selector the panel un-hides when that endpoint
+// cannot be reached.
+const FLEET_ORIGIN = 'https://api.jordimp.net';
+const FLEET_ENDPOINT = `${FLEET_ORIGIN}/**`;
+const FLEET_FALLBACK = '.fleet-panel .fallback:not(.hidden)';
+
 interface StubHold {
   readonly consumed: Promise<void>;
   readonly release: () => Promise<void>;
@@ -135,11 +142,29 @@ test.describe(`${EXPECTED_PAGES}-page sweep (R27, F10 R16, F15 R22, F16 R31, F26
       localeRoutes().sort()
     );
 
+    // FLEET_ENDPOINT is the live homelab API behind the FleetPanel, so the
+    // sweep must not depend on a third party: whether that host answers,
+    // refuses, or answers without CORS headers for the preview origin decides
+    // which console error Chromium logs. Routing it offline makes the failure
+    // constant and lets the fleet targets assert the documented degradation
+    // (R5) instead of merely tolerating noise.
+    await page.route(FLEET_ENDPOINT, (route) => route.abort('failed'));
+
+    // Chromium reports a failed subresource against the *resource* URL but a
+    // blocked CORS exchange against the *document*, so the live panel's noise is
+    // matched on both and dropped wherever it lands: the listener is bound to the
+    // page, not to the document, and the log can arrive after the sweep has moved
+    // on — which once failed an innocent target with the previous page's error.
+    const isLivePanelNoise = (message: ConsoleMessage): boolean =>
+      message.location().url.startsWith(FLEET_ORIGIN) || message.text().includes(FLEET_ORIGIN);
+
     const problems: string[] = [];
     for (const target of SWEEP_TARGETS) {
       const errors: string[] = [];
       const onConsole = (message: ConsoleMessage): void => {
-        if (message.type() === 'error') errors.push(`console.error: ${message.text()}`);
+        if (message.type() === 'error' && !isLivePanelNoise(message)) {
+          errors.push(`console.error: ${message.text()}`);
+        }
       };
       const onPageError = (error: Error): void => errors.push(`pageerror: ${error.message}`);
       page.on('console', onConsole);
@@ -151,6 +176,16 @@ test.describe(`${EXPECTED_PAGES}-page sweep (R27, F10 R16, F15 R22, F16 R31, F26
         const status = response?.status() ?? 0;
         if (status !== target.status) {
           problems.push(`${target.url}: status ${status} ≠ ${target.status}`);
+        }
+        if (target.url.includes('/fleet/')) {
+          // R5: with the endpoint forced offline the panel must degrade to its
+          // fallback instead of hanging on "connecting".
+          await page
+            .locator(FLEET_FALLBACK)
+            .waitFor({ state: 'visible', timeout: 5_000 })
+            .catch(() => {
+              problems.push(`${target.url}: the live panel never degraded to its fallback (R5)`);
+            });
         }
       } finally {
         page.off('console', onConsole);
@@ -176,17 +211,6 @@ test.describe(`${EXPECTED_PAGES}-page sweep (R27, F10 R16, F15 R22, F16 R31, F26
             .filter((message) => message !== DOCUMENT_404_ERROR)
             .map((message) => `${target.url}: ${message}`)
         );
-      } else if (target.url.includes('/fleet/')) {
-        // R5: the live panel is EXPECTED to be offline in CI — the EventSource
-        // to the homelab API fails by design and the page must degrade to the
-        // fallback. Chromium does not log the failed EventSource as a console
-        // error, but a resource-level error would also be connectivity noise:
-        // on fleet targets we drop resource-load errors wholesale (every static
-        // asset on these pages is same-origin and served by the preview server).
-        const others = errors.filter(
-          (message) => !/Failed to load resource|EventSource/i.test(message)
-        );
-        problems.push(...others.map((message) => `${target.url}: ${message}`));
       } else {
         problems.push(...errors.map((message) => `${target.url}: ${message}`));
       }
