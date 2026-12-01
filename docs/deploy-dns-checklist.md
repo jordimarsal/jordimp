@@ -182,3 +182,32 @@ nomic `:8080` + Qwen3-4B-Instruct-2507 `:8081` (GPU 1, binari del host).
 — DNS (104.21.42.171 / 172.67.163.180, edge CF) · health ok 210 chunks · ask
 real cobert amb cita (179 ms) · check-host.net 2/3 nodes (Sofia, Maribor, LA)
 HTTP 200 · informe: https://check-host.net/check-report/51d58c64kca7
+
+## 2026-12-01 — Pendent: ruta `/status*` per a status-api
+
+**Trobada:** `https://api.jordimp.net/status/*` respon 404 amb el cos de
+`ask-api` (`{"type":"about:blank",...}`), o sigui que el túnel **no té cap
+regla** per a `/status*` i tot cau al hostname d'`ask-api`. El panell de
+`/fleet/` mostra el fallback (R5) des del primer desplegament.
+
+**Fet al codi:** `status-api` serveix sota `/status` dins del contenidor
+(`SERVER_SERVLET_CONTEXT_PATH=/status` al `Dockerfile`) perquè Cloudflare no
+treu el prefix; el rate limit ara mira el camí dins del context (si no, quedava
+desactivat sota el context path). Verificat en local: `/status/api/health` 200,
+`/status/api/fleet` SSE amb `Access-Control-Allow-Origin: https://jordimp.net`,
+429 a la petició 61.
+
+**Pas manual (dashboard, token-managed — no és al repo):**
+
+- [ ] Zero Trust → Networks → Tunnels → túnel `jordimp-homelab` →
+      *Public Hostname*: `api.jordimp.net`, **Path** `/status*`,
+      Service `HTTP`, URL `status-api:8081` (nom del contenidor; `cloudflared`
+      viu al compose d'`ask-api` i els uneix la xarxa `ask-api_default`)
+- [ ] `docker compose up -d` a `~/Documents/CV/projects/jordimp/status-api`
+- [ ] Verificar:
+      `curl -s -o /dev/null -w '%{http_code}\n' https://api.jordimp.net/status/api/health` → 200
+      (i comprovar que `https://api.jordimp.net/api/health` segueix sent d'`ask-api`)
+- [ ] `curl -N -H 'Origin: https://jordimp.net' https://api.jordimp.net/status/api/fleet`
+      → `event:fleet` + capçalera `access-control-allow-origin` correcta
+- [ ] Obrir `https://jordimp.net/fleet/` i confirmar que el panell deixa de
+      mostrar el fallback

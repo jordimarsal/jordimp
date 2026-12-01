@@ -17,13 +17,17 @@ import java.time.Duration;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * T9: builds the image from the repo Dockerfile and waits for /api/health.
+ * T9: builds the image from the repo Dockerfile and waits for the deployed
+ * health path — the image sets SERVER_SERVLET_CONTEXT_PATH=/status, so the
+ * public route api.jordimp.net/status/api/* is what this asserts.
  * Skips cleanly when no Docker daemon is available (disabledWithoutDocker).
  * First run pays a full Maven build inside the image; later runs reuse the
  * cached dependency layer.
  */
 @Testcontainers(disabledWithoutDocker = true)
 class ContainerStartsTest {
+
+    private static final String BASE_PATH = "/status";
 
     @Container
     static final GenericContainer<?> APP = new GenericContainer<>(
@@ -32,12 +36,12 @@ class ContainerStartsTest {
                     .withFileFromFile("pom.xml", Path.of("pom.xml").toFile())
                     .withFileFromPath("src", Path.of("src")))
             .withExposedPorts(8081)
-            .waitingFor(Wait.forHttp("/api/health").forStatusCode(200)
+            .waitingFor(Wait.forHttp(BASE_PATH + "/api/health").forStatusCode(200)
                     .withStartupTimeout(Duration.ofMinutes(3)));
 
     @Test
     void containerServesHealth() throws Exception {
-        String url = "http://" + APP.getHost() + ":" + APP.getMappedPort(8081) + "/api/health";
+        String url = "http://" + APP.getHost() + ":" + APP.getMappedPort(8081) + BASE_PATH + "/api/health";
         HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
         HttpResponse<String> res = client.send(
                 HttpRequest.newBuilder(URI.create(url)).GET().build(),

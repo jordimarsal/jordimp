@@ -15,7 +15,9 @@ services:
     restart: unless-stopped
     # NOTE: The public route is configured in the Cloudflare dashboard (token-managed
     # tunnel): public hostname api.jordimp.net, path /status* -> service
-    # http://status-api:8081 (this container joins ask-api_default for it).
+    # http://status-api:8081 (this container joins ask-api_default for it). The
+    # /status prefix reaches the app as-is (Cloudflare does not strip it) and the
+    # image serves under it via SERVER_SERVLET_CONTEXT_PATH — see Dockerfile.
 networks:
   tunnel:
     external: true

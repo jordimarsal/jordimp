@@ -24,11 +24,26 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String path = request.getRequestURI();
+        String path = appPath(request);
         return !(path.equals("/api/status") || 
                  path.equals("/api/status/stream") || 
                  path.equals("/api/health") ||
                  path.equals("/api/fleet")); // T26.2: Added /api/fleet to protected set
+    }
+
+    /**
+     * Path as the application sees it, without the deployment prefix: the image
+     * runs under the /status context path (Cloudflare does not strip the tunnel
+     * prefix), and matching on the raw requestURI would leave the API
+     * unthrottled in production while the root-mounted tests stayed green.
+     */
+    private static String appPath(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        String contextPath = request.getContextPath();
+        if (contextPath != null && !contextPath.isEmpty() && uri.startsWith(contextPath)) {
+            return uri.substring(contextPath.length());
+        }
+        return uri;
     }
 
     @Override
