@@ -11,9 +11,10 @@ import { existsSync } from 'node:fs';
  */
 
 const HOOKS_DIR = '.githooks';
-// S4036: resolve git against a fixed PATH instead of inheriting the environment's.
-const GIT_ENV = { PATH: '/usr/bin:/bin' };
-const QUIET = { stdio: 'ignore', env: GIT_ENV };
+// S4036: spawn git by absolute path — never let the inherited PATH pick the binary.
+const GIT_CANDIDATES = ['/usr/bin/git', '/bin/git', '/usr/local/bin/git'];
+const GIT = GIT_CANDIDATES.find((candidate) => existsSync(candidate));
+const QUIET = { stdio: 'ignore' };
 
 if (!existsSync(HOOKS_DIR)) {
   console.log(`install-hooks: ${HOOKS_DIR}/ not present — skipping the hook install`);
@@ -21,8 +22,9 @@ if (!existsSync(HOOKS_DIR)) {
 }
 
 try {
-  execFileSync('git', ['rev-parse', '--git-dir'], QUIET);
-  execFileSync('git', ['config', 'core.hooksPath', HOOKS_DIR], QUIET);
+  if (!GIT) throw new Error(`git not found in ${GIT_CANDIDATES.join(', ')}`);
+  execFileSync(GIT, ['rev-parse', '--git-dir'], QUIET);
+  execFileSync(GIT, ['config', 'core.hooksPath', HOOKS_DIR], QUIET);
   console.log(`install-hooks: hooks armed (core.hooksPath=${HOOKS_DIR}) — pre-push verifies the parity oracle`);
   console.log('install-hooks: bypass a single push with git push --no-verify');
 } catch (error) {

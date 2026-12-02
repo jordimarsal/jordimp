@@ -94,7 +94,10 @@ function blogIndexLine(data: LlmsData): string {
 
 function postLines(data: LlmsData): string {
   return data.blog.posts
-    .map((post) => `- ${mdLink(`Blog: ${post.title}`, enUrl(post.route))} — ${post.summary} (${post.date})`)
+    .map((post) => {
+      const label = `Blog: ${post.title}`;
+      return `- ${mdLink(label, enUrl(post.route))} — ${post.summary} (${post.date})`;
+    })
     .join('\n');
 }
 

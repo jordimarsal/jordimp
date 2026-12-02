@@ -8,21 +8,35 @@ const escapeCell = (value: string): string =>
     .replaceAll('>', '&gt;')
     .replaceAll('"', '&quot;');
 
+const listItem = (item: string): string => `<li>${item}</li>`;
+
+const listItems = (items: readonly string[]): string =>
+  `<ul>${items.map(listItem).join('')}</ul>`;
+
+const headCell = (cell: string): string => `<th>${escapeCell(cell)}</th>`;
+
+const headRow = (cells: readonly string[]): string => `<tr>${cells.map(headCell).join('')}</tr>`;
+
+const bodyCell = (cell: string): string => `<td>${escapeCell(cell)}</td>`;
+
+const bodyRow = (row: readonly string[]): string => `<tr>${row.map(bodyCell).join('')}</tr>`;
+
+const tableBody = (rows: readonly (readonly string[])[]): string =>
+  `<tbody>${rows.map(bodyRow).join('')}</tbody>`;
+
 export function renderPostBlock(block: PostBlock, lang: Locale): string {
   switch (block.kind) {
     case 'paragraph':
       return `<p>${block.html[lang]}</p>`;
     case 'list':
-      return `<ul>${block.items[lang].map((item) => `<li>${item}</li>`).join('')}</ul>`;
+      return listItems(block.items[lang]);
     case 'subheading':
       return `<h3 id="${block.anchor}">${block.text[lang]}</h3>`;
     case 'table':
       return [
         '<div class="table-scroll"><table>',
-        `<thead><tr>${block.head.map((cell) => `<th>${escapeCell(cell)}</th>`).join('')}</tr></thead>`,
-        `<tbody>${block.rows
-          .map((row) => `<tr>${row.map((cell) => `<td>${escapeCell(cell)}</td>`).join('')}</tr>`)
-          .join('')}</tbody>`,
+        `<thead>${headRow(block.head)}</thead>`,
+        tableBody(block.rows),
         '</table></div>',
       ].join('');
   }

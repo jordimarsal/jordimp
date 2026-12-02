@@ -1,4 +1,3 @@
-import type { Locale } from '../lib/i18n';
 import type { L10n } from './types';
 
 type FleetColumns = { model: string; global: string; tps: string; updated: string };

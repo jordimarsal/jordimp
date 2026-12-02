@@ -3,8 +3,10 @@
 import datetime as dt
 import logging
 import tempfile
-from dataclasses import replace
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, cast
 
 import typer
 import uvicorn
@@ -24,6 +26,7 @@ from ask_api.corpus import (
     load_manifest,
     read_sources,
 )
+from ask_api.ports import Embedder, VectorIndex
 from ask_api.result import BelowThreshold, Err, IndexStale, Result, UpstreamError
 from ask_api.service import AnswerService
 
@@ -135,6 +138,15 @@ def _chunk_corpus(settings: Settings) -> list[Chunk]:
     return [replace(chunk, id=index) for index, chunk in enumerate(per_document)]
 
 
+@dataclass(frozen=True)
+class _Golden:
+    """Parsed retrieval golden set: questions, off-corpus probes, active floor."""
+
+    questions: list[dict[str, Any]]
+    off_corpus: list[dict[str, Any]]
+    floor: float
+
+
 @app.command("eval")
 def eval_gate(
     golden_path: Path = typer.Option(
@@ -145,23 +157,59 @@ def eval_gate(
 ) -> None:
     """Retrieval eval gate: golden questions must retrieve their expected source."""
     settings = Settings()
-    try:
-        golden = yaml.safe_load(golden_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        typer.echo(f"golden set not found: {golden_path}", err=True)
-        raise typer.Exit(code=1) from None
-    if not isinstance(golden, dict) or not isinstance(golden.get("questions"), list):
-        typer.echo("golden set must contain a 'questions' list", err=True)
-        raise typer.Exit(code=1)
-    questions = golden["questions"]
-    floor = float(golden.get("floor", 0.9))
-    if settings.embed_backend != "hash":
-        floor = float(golden.get("floor_real", floor))
-    off_corpus = golden.get("off_corpus", [])
-
+    golden = _load_golden(golden_path, settings)
     chunks = _chunk_corpus(settings)
     embedder = build_embedder(settings)
-    queries = [str(item["q"]) for item in questions] + [str(item["q"]) for item in off_corpus]
+    queries = [str(item["q"]) for item in golden.questions] + [
+        str(item["q"]) for item in golden.off_corpus
+    ]
+    vectors, query_vectors = _embed_eval(settings, embedder, chunks, queries)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        index = _eval_index(settings, chunks, vectors, tmp)
+        service = AnswerService(
+            embedder=embedder,
+            index=index,
+            generator=build_generator(settings),
+            top_k=settings.top_k,
+            threshold=settings.threshold,
+            query_prefix=settings.embed_query_prefix,
+        )
+        hits = _score_questions(golden.questions, query_vectors, index, settings)
+        honest = _probe_off_corpus(service, queries, len(golden.questions), golden.off_corpus)
+        recall = hits / len(golden.questions) if golden.questions else 0.0
+        typer.echo(
+            f"recall {hits}/{len(golden.questions)} = {recall:.3f} (floor {golden.floor:.2f}) · "
+            f"off-corpus honest: {honest}/{len(golden.off_corpus)}"
+        )
+        if recall < golden.floor or honest < len(golden.off_corpus):
+            raise typer.Exit(code=1)
+
+
+def _load_golden(path: Path, settings: Settings) -> _Golden:
+    """Read and validate the golden YAML, resolving the floor for the backend."""
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        typer.echo(f"golden set not found: {path}", err=True)
+        raise typer.Exit(code=1) from None
+    if not isinstance(raw, dict) or not isinstance(raw.get("questions"), list):
+        typer.echo("golden set must contain a 'questions' list", err=True)
+        raise typer.Exit(code=1)
+    floor = float(raw.get("floor", 0.9))
+    if settings.embed_backend != "hash":
+        floor = float(raw.get("floor_real", floor))
+    return _Golden(
+        questions=cast(list[dict[str, Any]], raw["questions"]),
+        off_corpus=cast(list[dict[str, Any]], raw.get("off_corpus", [])),
+        floor=floor,
+    )
+
+
+def _embed_eval(
+    settings: Settings, embedder: Embedder, chunks: list[Chunk], queries: list[str]
+) -> tuple[Sequence[Sequence[float]], Sequence[Sequence[float]]]:
+    """Embed corpus chunks and query set with their configured prefixes."""
     doc_prefix = settings.embed_doc_prefix
     query_prefix = settings.embed_query_prefix
     try:
@@ -170,68 +218,87 @@ def eval_gate(
     except UpstreamError as exc:
         typer.echo(f"embedding failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
+    return vectors, query_vectors
 
-    with tempfile.TemporaryDirectory() as tmp:
-        index = SqliteVecIndex(Path(tmp) / "eval.sqlite", settings.embed_dim)
-        index.rebuild(
-            chunks,
-            vectors,
-            IndexMeta(
-                corpus_sha256="eval",
-                built_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
-                model="eval",
-                dim=settings.embed_dim,
-                chunks=len(chunks),
-            ),
-        )
-        service = AnswerService(
-            embedder=embedder,
-            index=index,
-            generator=build_generator(settings),
-            top_k=settings.top_k,
-            threshold=settings.threshold,
-            query_prefix=query_prefix,
-        )
-        hits = 0
-        for offset, item in enumerate(questions):
-            question = str(item["q"])
-            raw_expect = item["expect"]
-            expected: tuple[str, ...] = (
-                tuple(str(entry) for entry in raw_expect)
-                if isinstance(raw_expect, list)
-                else (str(raw_expect),)
-            )
-            scored = index.search(query_vectors[offset], settings.top_k)
-            sources = [item_.chunk.source for item_ in scored]
-            best = scored[0].score if scored else 0.0
-            if any(expect in sources for expect in expected):
-                hits += 1
-                typer.echo(f"PASS  {question[:64]}  ({best:.3f})")
-            else:
-                top_sources = ", ".join(sources[:2]) if sources else "nothing"
-                typer.echo(
-                    f"FAIL  {question[:64]}  ({best:.3f}; want {expected[0]}; top: {top_sources})"
-                )
-        recall = hits / len(questions) if questions else 0.0
 
-        honest = 0
-        for offset, item in enumerate(off_corpus):
-            base = len(questions) + offset
-            lang = str(item.get("lang", "en"))
-            outcome = service.answer(queries[base], lang)  # type: ignore[arg-type]
-            if isinstance(outcome, Err):
-                gate = "retrieval" if isinstance(outcome.error, BelowThreshold) else "citations"
-                honest += 1
-                typer.echo(f"SAFE  {queries[base][:64]}  (refused by {gate})")
-            else:
-                typer.echo(f"LEAK  {queries[base][:64]}  (answered as covered!)")
+def _eval_index(
+    settings: Settings, chunks: list[Chunk], vectors: Sequence[Sequence[float]], tmp: str
+) -> SqliteVecIndex:
+    """Build a throwaway index for the eval run, inside the temporary dir."""
+    index = SqliteVecIndex(Path(tmp) / "eval.sqlite", settings.embed_dim)
+    index.rebuild(
+        chunks,
+        vectors,
+        IndexMeta(
+            corpus_sha256="eval",
+            built_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            model="eval",
+            dim=settings.embed_dim,
+            chunks=len(chunks),
+        ),
+    )
+    return index
 
-        typer.echo(
-            f"recall {hits}/{len(questions)} = {recall:.3f} (floor {floor:.2f}) · "
-            f"off-corpus honest: {honest}/{len(off_corpus)}"
-        )
-        if recall < floor or honest < len(off_corpus):
-            raise typer.Exit(code=1)
+
+def _expected_sources(raw_expect: object) -> tuple[str, ...]:
+    """Normalize a golden `expect` entry to a tuple of source paths."""
+    if isinstance(raw_expect, list):
+        return tuple(str(entry) for entry in raw_expect)
+    return (str(raw_expect),)
+
+
+def _score_question(
+    index: VectorIndex,
+    question: str,
+    expected: tuple[str, ...],
+    vector: Sequence[float],
+    top_k: int,
+) -> bool:
+    """Report one golden question; `True` when its expected source was retrieved."""
+    scored = index.search(vector, top_k)
+    sources = [hit.chunk.source for hit in scored]
+    best = scored[0].score if scored else 0.0
+    if any(expect in sources for expect in expected):
+        typer.echo(f"PASS  {question[:64]}  ({best:.3f})")
+        return True
+    top_sources = ", ".join(sources[:2]) if sources else "nothing"
+    typer.echo(f"FAIL  {question[:64]}  ({best:.3f}; want {expected[0]}; top: {top_sources})")
+    return False
+
+
+def _score_questions(
+    questions: list[dict[str, Any]],
+    query_vectors: Sequence[Sequence[float]],
+    index: VectorIndex,
+    settings: Settings,
+) -> int:
+    hits = 0
+    for offset, item in enumerate(questions):
+        expected = _expected_sources(item["expect"])
+        if _score_question(index, str(item["q"]), expected, query_vectors[offset], settings.top_k):
+            hits += 1
+    return hits
+
+
+def _probe_off_corpus(
+    service: AnswerService,
+    queries: list[str],
+    questions_len: int,
+    off_corpus: list[dict[str, Any]],
+) -> int:
+    """Count off-corpus probes refused by the retrieval/citation guard."""
+    honest = 0
+    for offset, item in enumerate(off_corpus):
+        base = questions_len + offset
+        lang = str(item.get("lang", "en"))
+        outcome = service.answer(queries[base], lang)  # type: ignore[arg-type]
+        if isinstance(outcome, Err):
+            gate = "retrieval" if isinstance(outcome.error, BelowThreshold) else "citations"
+            honest += 1
+            typer.echo(f"SAFE  {queries[base][:64]}  (refused by {gate})")
+        else:
+            typer.echo(f"LEAK  {queries[base][:64]}  (answered as covered!)")
+    return honest
 
 
 def _load_corpus(settings: Settings) -> tuple[CorpusFile, ...]:

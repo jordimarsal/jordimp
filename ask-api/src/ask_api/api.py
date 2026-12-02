@@ -41,6 +41,9 @@ _SECURITY_HEADERS = {
     "strict-transport-security": "max-age=31536000",
 }
 
+_INVALID_REQUEST_TITLE = "Invalid request"
+_TOO_MANY_REQUESTS_TITLE = "Too many requests"
+
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=_HARD_QUESTION_LIMIT)
@@ -132,6 +135,48 @@ def create_app(settings: Settings, deps: Deps | None = None) -> FastAPI:
         allow_headers=["Content-Type"],
         max_age=600,
     )
+    _install_middlewares(app)
+    _install_exception_handlers(app)
+
+    @app.get("/")
+    def root() -> dict[str, Any]:
+        return {
+            "name": "ask-api",
+            "version": __version__,
+            "endpoints": ["/api/ask", "/api/health", "/demo"],
+            "site": "https://jordimp.net",
+        }
+
+    @app.get("/demo", include_in_schema=False)
+    def demo() -> Response:
+        """Minimal browser UI so the API is demoable from any phone."""
+        page = (Path(__file__).with_name("demo.html")).read_text(encoding="utf-8")
+        return Response(content=page, media_type="text/html")
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return resolved.health.report()
+
+    @app.post("/api/ask")
+    async def ask(payload: AskRequest, request: Request) -> JSONResponse:
+        return await _answer_blocking(resolved, settings, payload, request)
+
+    @app.post("/api/ask/stream")
+    async def ask_stream(payload: AskRequest, request: Request) -> Response:
+        """SSE twin of `/api/ask`: deltas first, the validated body last.
+
+        The citation guard runs on the accumulated text before the terminal
+        event, so mid-stream deltas are progress, never authority. The last
+        data event mirrors the blocking response shape exactly, followed by
+        the `data: [DONE]` sentinel.
+        """
+        return _answer_stream(resolved, settings, payload, request)
+
+    return app
+
+
+def _install_middlewares(app: FastAPI) -> None:
+    """Access log, then hardening (added last so it wraps the handler first)."""
 
     @app.middleware("http")
     async def access_log(
@@ -167,6 +212,8 @@ def create_app(settings: Settings, deps: Deps | None = None) -> FastAPI:
             response.headers[name] = value
         return response
 
+
+def _install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(UpstreamError)
     async def handle_upstream(request: Request, exc: UpstreamError) -> JSONResponse:
         logger.warning("upstream failure service=%s path=%s", exc.service, request.url.path)
@@ -174,171 +221,154 @@ def create_app(settings: Settings, deps: Deps | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
-        return _problem(422, "Invalid request", "the request body does not match the API contract")
+        return _problem(
+            422, _INVALID_REQUEST_TITLE, "the request body does not match the API contract"
+        )
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         return _problem(exc.status_code, _http_title(exc.status_code), str(exc.detail))
 
-    @app.get("/")
-    def root() -> dict[str, Any]:
-        return {
-            "name": "ask-api",
-            "version": __version__,
-            "endpoints": ["/api/ask", "/api/health", "/demo"],
-            "site": "https://jordimp.net",
-        }
 
-    @app.get("/demo", include_in_schema=False)
-    def demo() -> Response:
-        """Minimal browser UI so the API is demoable from any phone."""
-        page = (Path(__file__).with_name("demo.html")).read_text(encoding="utf-8")
-        return Response(content=page, media_type="text/html")
+def _guard(
+    request: Request, raw_question: str, settings: Settings, deps: Deps
+) -> JSONResponse | None:
+    """Boundary guards shared by `/api/ask` and `/api/ask/stream`.
 
-    @app.get("/api/health")
-    def health() -> dict[str, Any]:
-        return resolved.health.report()
+    A problem response means the request stops here; `None` means it may go on
+    (and, when the concurrency gate was acquired, the route owns the release).
+    """
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in settings.cors_origin_list:
+        return _problem(403, "Forbidden", "origin is not allowed")
+    question = raw_question.strip()
+    if not question:
+        return _problem(422, _INVALID_REQUEST_TITLE, "question must not be blank")
+    if len(question) > settings.max_question_chars:
+        return _problem(
+            422,
+            _INVALID_REQUEST_TITLE,
+            f"question exceeds {settings.max_question_chars} characters",
+        )
+    key = _client_key(request)
+    problem = _rate_limit_problem(key, deps)
+    if problem is not None:
+        return problem
+    return _busy_problem(key, deps)
 
-    @app.post("/api/ask")
-    async def ask(payload: AskRequest, request: Request) -> JSONResponse:
-        origin = request.headers.get("origin")
-        if origin is not None and origin not in settings.cors_origin_list:
-            return _problem(403, "Forbidden", "origin is not allowed")
-        question = payload.question.strip()
-        if not question:
-            return _problem(422, "Invalid request", "question must not be blank")
-        if len(question) > settings.max_question_chars:
-            return _problem(
-                422,
-                "Invalid request",
-                f"question exceeds {settings.max_question_chars} characters",
-            )
-        key = _client_key(request)
-        if not resolved.limiter.allow(key):
-            logger.warning("rate limit exceeded client=%s", key)
-            return _problem(
-                429,
-                "Too many requests",
-                "rate limit exceeded",
-                retry_after_s=max(1, resolved.limiter.retry_after(key)),
-            )
-        if not resolved.gate.try_acquire():
-            logger.warning("concurrency gate rejected client=%s", key)
-            return _problem(
-                429,
-                "Too many requests",
-                "server is busy, retry shortly",
-                retry_after_s=_BUSY_RETRY_AFTER_S,
-            )
-        started = time.perf_counter()
-        try:
-            outcome = await asyncio.wait_for(
-                asyncio.to_thread(resolved.service.answer, question, payload.lang),
-                timeout=settings.route_timeout_s,
-            )
-        except TimeoutError:
-            logger.warning("route timeout client=%s", key)
-            return _problem(
-                504,
-                "Gateway timeout",
-                "request exceeded the time limit",
-                retry_after_s=_BUSY_RETRY_AFTER_S,
-            )
-        finally:
-            resolved.gate.release()
-        route_ms = int((time.perf_counter() - started) * 1000)
-        if isinstance(outcome, Err):
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "answer": not_covered_text(payload.lang),
-                    "citations": [],
-                    "lang": payload.lang,
-                    "covered": False,
-                    "latency_ms": route_ms,
-                },
-            )
-        answer = outcome.value
+
+def _rate_limit_problem(key: str, deps: Deps) -> JSONResponse | None:
+    if deps.limiter.allow(key):
+        return None
+    logger.warning("rate limit exceeded client=%s", key)
+    return _problem(
+        429,
+        _TOO_MANY_REQUESTS_TITLE,
+        "rate limit exceeded",
+        retry_after_s=max(1, deps.limiter.retry_after(key)),
+    )
+
+
+def _busy_problem(key: str, deps: Deps) -> JSONResponse | None:
+    if deps.gate.try_acquire():
+        return None
+    logger.warning("concurrency gate rejected client=%s", key)
+    return _problem(
+        429,
+        _TOO_MANY_REQUESTS_TITLE,
+        "server is busy, retry shortly",
+        retry_after_s=_BUSY_RETRY_AFTER_S,
+    )
+
+
+async def _answer_blocking(
+    deps: Deps, settings: Settings, payload: AskRequest, request: Request
+) -> JSONResponse:
+    """Blocking `/api/ask`: guards, one answer, the citation-guarded body."""
+    problem = _guard(request, payload.question, settings, deps)
+    if problem is not None:
+        return problem
+    question = payload.question.strip()
+    key = _client_key(request)
+    started = time.perf_counter()
+    try:
+        outcome = await asyncio.wait_for(
+            asyncio.to_thread(deps.service.answer, question, payload.lang),
+            timeout=settings.route_timeout_s,
+        )
+    except TimeoutError:
+        logger.warning("route timeout client=%s", key)
+        return _problem(
+            504,
+            "Gateway timeout",
+            "request exceeded the time limit",
+            retry_after_s=_BUSY_RETRY_AFTER_S,
+        )
+    finally:
+        deps.gate.release()
+    route_ms = int((time.perf_counter() - started) * 1000)
+    if isinstance(outcome, Err):
         return JSONResponse(
             status_code=200,
             content={
-                "answer": answer.text,
-                "citations": [
-                    {
-                        "source": citation.source,
-                        "title": citation.title,
-                        "heading": citation.heading,
-                    }
-                    for citation in answer.citations
-                ],
+                "answer": not_covered_text(payload.lang),
+                "citations": [],
                 "lang": payload.lang,
-                "covered": answer.covered,
-                "latency_ms": answer.latency_ms if answer.latency_ms else route_ms,
+                "covered": False,
+                "latency_ms": route_ms,
             },
         )
-
-    @app.post("/api/ask/stream")
-    async def ask_stream(payload: AskRequest, request: Request) -> Response:
-        """SSE twin of `/api/ask`: deltas first, the validated body last.
-
-        The citation guard runs on the accumulated text before the terminal
-        event, so mid-stream deltas are progress, never authority. The last
-        data event mirrors the blocking response shape exactly, followed by
-        the `data: [DONE]` sentinel.
-        """
-        origin = request.headers.get("origin")
-        if origin is not None and origin not in settings.cors_origin_list:
-            return _problem(403, "Forbidden", "origin is not allowed")
-        question = payload.question.strip()
-        if not question:
-            return _problem(422, "Invalid request", "question must not be blank")
-        if len(question) > settings.max_question_chars:
-            return _problem(
-                422,
-                "Invalid request",
-                f"question exceeds {settings.max_question_chars} characters",
-            )
-        key = _client_key(request)
-        if not resolved.limiter.allow(key):
-            logger.warning("rate limit exceeded client=%s", key)
-            return _problem(
-                429,
-                "Too many requests",
-                "rate limit exceeded",
-                retry_after_s=max(1, resolved.limiter.retry_after(key)),
-            )
-        if not resolved.gate.try_acquire():
-            logger.warning("concurrency gate rejected client=%s", key)
-            return _problem(
-                429,
-                "Too many requests",
-                "server is busy, retry shortly",
-                retry_after_s=_BUSY_RETRY_AFTER_S,
-            )
-        started = time.perf_counter()
-
-        def events() -> Iterator[str]:
-            try:
-                for event in resolved.service.answer_stream(question, payload.lang):
-                    body = _stream_body(event, payload.lang, started)
-                    yield f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
-            except UpstreamError:
-                logger.warning("upstream failure during stream client=%s", key)
-                body = {
-                    "type": "error",
-                    "answer": not_covered_text(payload.lang),
-                    "citations": [],
-                    "lang": payload.lang,
-                    "covered": False,
+    answer = outcome.value
+    return JSONResponse(
+        status_code=200,
+        content={
+            "answer": answer.text,
+            "citations": [
+                {
+                    "source": citation.source,
+                    "title": citation.title,
+                    "heading": citation.heading,
                 }
+                for citation in answer.citations
+            ],
+            "lang": payload.lang,
+            "covered": answer.covered,
+            "latency_ms": answer.latency_ms if answer.latency_ms else route_ms,
+        },
+    )
+
+
+def _answer_stream(
+    deps: Deps, settings: Settings, payload: AskRequest, request: Request
+) -> Response:
+    """SSE twin of `/api/ask`: guards, then the deltas and the validated body."""
+    problem = _guard(request, payload.question, settings, deps)
+    if problem is not None:
+        return problem
+    question = payload.question.strip()
+    key = _client_key(request)
+    started = time.perf_counter()
+
+    def events() -> Iterator[str]:
+        try:
+            for event in deps.service.answer_stream(question, payload.lang):
+                body = _stream_body(event, payload.lang, started)
                 yield f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
-            finally:
-                resolved.gate.release()
-            yield "data: [DONE]\n\n"
+        except UpstreamError:
+            logger.warning("upstream failure during stream client=%s", key)
+            body = {
+                "type": "error",
+                "answer": not_covered_text(payload.lang),
+                "citations": [],
+                "lang": payload.lang,
+                "covered": False,
+            }
+            yield f"data: {json.dumps(body, ensure_ascii=False)}\n\n"
+        finally:
+            deps.gate.release()
+        yield "data: [DONE]\n\n"
 
-        return StreamingResponse(events(), media_type="text/event-stream")
-
-    return app
+    return StreamingResponse(events(), media_type="text/event-stream")
 
 
 def _stream_body(event: dict[str, object], lang: Lang, started: float) -> dict[str, Any]:

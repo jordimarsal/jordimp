@@ -37,17 +37,51 @@ function isCitation(value: unknown): value is PorterCitation {
   );
 }
 
+interface StreamHandlers {
+  onDelta: (text: string) => void;
+  onDone: (body: PorterAnswer) => void;
+  onRefused: (topScore: unknown) => void;
+  onError: (body: StreamEvent) => void;
+}
+
+/** Apply one decoded SSE event to the consumer callbacks. */
+function dispatchEvent(event: StreamEvent, handlers: StreamHandlers): void {
+  if (event.type === 'delta' && typeof event.text === 'string') {
+    handlers.onDelta(event.text);
+    return;
+  }
+  if (event.type === 'error') {
+    handlers.onError(event);
+    return;
+  }
+  if (event.type === 'refused') {
+    handlers.onRefused(event.top_score);
+    return;
+  }
+  if (typeof event.answer !== 'string') return;
+  // The terminal SSE event mirrors /api/ask: no `type`, and it is the
+  // citation-guarded answer that replaces the streamed raw deltas.
+  if (event.covered === false) handlers.onRefused(event.top_score);
+  else handlers.onDone(event);
+}
+
+/** Feed one complete SSE frame (the text between blank lines); `false` ends the stream. */
+function dispatchFrame(frame: string, handlers: StreamHandlers): boolean {
+  for (const line of frame.split('\n')) {
+    if (!line.startsWith('data: ')) continue;
+    const payload = line.slice('data: '.length);
+    if (payload === '[DONE]') return false;
+    dispatchEvent(JSON.parse(payload) as StreamEvent, handlers);
+  }
+  return true;
+}
+
 /** Consume the ask-api SSE stream (`/api/ask/stream`, POST + ReadableStream). */
 async function streamAnswer(
   endpoint: string,
   question: string,
   lang: string,
-  handlers: {
-    onDelta: (text: string) => void;
-    onDone: (body: PorterAnswer) => void;
-    onRefused: (topScore: unknown) => void;
-    onError: (body: StreamEvent) => void;
-  },
+  handlers: StreamHandlers,
 ): Promise<void> {
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -66,26 +100,9 @@ async function streamAnswer(
     buffer += decoder.decode(value, { stream: true });
     let boundary = buffer.indexOf('\n\n');
     while (boundary !== -1) {
-      const chunk = buffer.slice(0, boundary);
+      const frame = buffer.slice(0, boundary);
       buffer = buffer.slice(boundary + 2);
-      for (const line of chunk.split('\n')) {
-        if (!line.startsWith('data: ')) continue;
-        const payload = line.slice('data: '.length);
-        if (payload === '[DONE]') return;
-        const event = JSON.parse(payload) as StreamEvent;
-        if (event.type === 'delta' && typeof event.text === 'string') {
-          handlers.onDelta(event.text);
-        } else if (event.type === 'error') {
-          handlers.onError(event);
-        } else if (event.type === 'refused') {
-          handlers.onRefused(event.top_score);
-        } else if (typeof event.answer === 'string') {
-          // The terminal SSE event mirrors /api/ask: no `type`, and it is the
-          // citation-guarded answer that replaces the streamed raw deltas.
-          if (event.covered === false) handlers.onRefused(event.top_score);
-          else handlers.onDone(event);
-        }
-      }
+      if (!dispatchFrame(frame, handlers)) return;
       boundary = buffer.indexOf('\n\n');
     }
   }
