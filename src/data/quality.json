@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-07T13:31:24.006Z",
-  "commit": "0ee3efce13c08773ee662c5c21248d598a2d3ae5",
+  "generatedAt": "2026-12-14T19:19:20.124Z",
+  "commit": "4053c52320082504fac89018496aec845b77bc67",
   "lighthouse": {
     "performance": 1,
     "accessibility": 0.96,
@@ -109,6 +109,15 @@
     },
     {
       "date": "2026-12-07",
+      "scores": {
+        "performance": 1,
+        "accessibility": 0.96,
+        "bestPractices": 1,
+        "seo": 1
+      }
+    },
+    {
+      "date": "2026-12-14",
       "scores": {
         "performance": 1,
         "accessibility": 0.96,
