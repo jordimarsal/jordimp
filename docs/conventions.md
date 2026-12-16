@@ -112,12 +112,18 @@ Follow the plan's file map (`docs/superpowers/plans/2026-09-16-portfolio-phase0-
 - **One behavior per test**; Arrange–Act–Assert; no inter-test coupling, no shared
   mutable state.
 - TS: Vitest for units; Playwright for e2e — `tests/smoke.spec.ts` is the contract:
-  86-page sweep (splash, 404, 84 locale routes) with zero console errors + parity
-  assertions against `tests/fixtures/parity.json`; behavior specs live in dedicated
-  `tests/*.spec.ts` files (interactions, projects, cases, departments, cv, notfound,
-  seo-head). Infrastructure contracts are pinned by tests too: the audit workflow
-  (`quality.yml`) is asserted by `quality.spec.ts` (triggers, permissions, 40-hex
-  action pins) so a workflow regression fails the unit suite.
+  a sweep of every built page (splash, 404 and the locale routes — project and
+  department slugs come from `src/data/content`), sized by the parity oracle
+  `tests/fixtures/parity.json` (`_meta.counts`) rather than a hand-copied number,
+  with zero console errors + parity assertions against the same file; behavior
+  specs live in dedicated `tests/*.spec.ts` files (interactions, projects, cases,
+  departments, cv, notfound, seo-head). Infrastructure contracts are pinned by
+  tests too: the audit workflow (`quality.yml`) is asserted by `quality.spec.ts`
+  (triggers, permissions, 40-hex action pins) so a workflow regression fails the
+  unit suite; the dependency manifest and lockfile by
+  `src/lib/dependency-contract.spec.ts`; the published documentation and hooks by
+  `src/lib/docs-contract.spec.ts`, and the commit-msg hook by
+  `src/lib/commit-msg.spec.ts`.
 - Java: JUnit 5 + AssertJ + Awaitility; SSE payload pinned by a contract test whose
   fixture is shared with the front.
 - Python: pytest (+ `pytest-asyncio` for FastAPI); retrieval quality gated by the

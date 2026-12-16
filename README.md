@@ -23,8 +23,10 @@ production** — running its own fine-tuned 2B gen model (see Services) — and
 Every push to `main` runs the QA pipeline in `.github/workflows/`; **deploys only
 happen if all three jobs pass** (`deploy.needs: qa`):
 
-- **e2e** — Playwright suite: 86-page sweep (splash, 404, 84 locale routes) with
-  zero console errors + golden parity fixtures (titles, copy, plates, flags),
+- **e2e** — Playwright suite: a sweep of every built page (splash, 404 and the
+  locale routes), sized by the committed parity oracle
+  `tests/fixtures/parity.json` rather than a hand-kept number, with zero console
+  errors + golden parity fixtures (titles, copy, plates, flags),
   interaction/behavior specs, < 120 s
 - **content** — census + trilingual QA against `src/data`, no-phone scan,
   internal-link resolution gate, external-link check (3 attempts)
@@ -46,7 +48,7 @@ All workflow actions are SHA-pinned; the pipeline runs with minimal
 | `npm run check`         | Run `astro check` diagnostics                |
 | `npm test`              | Unit tests (vitest, colocated `*.spec.ts`)   |
 | `npm run test:e2e`      | Build + Playwright smoke suite               |
-| `npm run qa:lighthouse` | Lighthouse CI gate (local thresholds ≥ 0.95) |
+| `npm run qa:lighthouse` | Lighthouse CI gate (performance ≥ 0.90, other categories ≥ 0.95 — `lighthouserc.json`); see "Running Lighthouse locally" below |
 | `npm run qa:parity`     | Verify the committed parity oracle is fresh  |
 | `npm run qa:guard`      | Build + verify the oracle (runs on `git push`) |
 | `npm run qa:content`    | Content QA (no-phone + structure)            |
@@ -58,6 +60,26 @@ Any change to markup or copy moves the distilled fixture, so a forgotten
 `npm run distill:parity` blocks the push instead of turning `main` red on CI. It
 skips itself when `node_modules` is absent; `git push --no-verify` bypasses it for a
 single push (CI still gates the deploy).
+`npm ci` also arms a tracked **commit-msg hook** (`.githooks/commit-msg`) that
+checks every commit subject against Conventional Commits
+(`<type>(<scope>)!: <summary>`); git-generated subjects (merges, reverts,
+fixups) pass, and `git commit --no-verify` bypasses it for a single commit.
+
+**Running Lighthouse locally.** `qa:lighthouse` starts `astro preview` itself
+and needs a Chrome binary. On a machine without system Chrome, point
+`CHROME_PATH` at Playwright's Chromium: the command
+`npx playwright install chromium --dry-run` prints its install location, and
+the binary is `<install location>/chrome-linux64/chrome` on Linux. In agent
+shells (OpenCode, Claude Code, …) prefix the command with
+`ASTRO_PREVIEW_BACKGROUND=1`: astro daemonizes `preview` when it detects an
+agent, the server command exits at once, and Playwright aborts with
+`Process from config webServer exited early`. Clear a daemonized preview left
+behind with `npx astro preview stop`. The same prefix fixes `npm run test:e2e`.
+
+```sh
+npx astro preview stop
+ASTRO_PREVIEW_BACKGROUND=1 CHROME_PATH=<install location>/chrome-linux64/chrome npm run qa:lighthouse
+```
 
 ## Layout
 

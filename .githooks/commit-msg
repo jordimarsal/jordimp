@@ -1,0 +1,46 @@
+#!/bin/sh
+# commit-msg — Conventional Commits shape guard. Armed by `npm ci` / `npm install`
+# through npm's `prepare` lifecycle (scripts/install-hooks.mjs sets core.hooksPath=.githooks),
+# beside the pre-push parity guard.
+#
+# Shape only: <type>(<scope>)!: <summary>. Any lowercase type word passes — the
+# documented rule is the shape, and this repository's history holds non-standard
+# types (deploy:, post(blog):, ops(status-api):) that passed review.
+#
+# Bypass one commit with `git commit --no-verify`.
+set -u
+
+message_file="${1:-}"
+
+# Fail-open on I/O: a linter must never make the repository uncommittable. Git
+# still owns the empty-message abort, and --no-verify remains the deliberate bypass.
+if [ ! -f "$message_file" ] || [ ! -r "$message_file" ]; then
+  echo "commit-msg: cannot read '$message_file' — skipping the Conventional Commits check" >&2
+  exit 0
+fi
+
+# The subject is the first line that is neither blank nor a '#' comment: with an
+# editor, git hands over the template too and strips the comments afterwards.
+subject="$(grep -v '^[[:space:]]*#' "$message_file" | grep -v '^[[:space:]]*$' | head -n 1)"
+[ -n "$subject" ] || exit 0
+
+# Generated subjects carry their own semantics (merges, reverts, autosquash targets).
+case "$subject" in
+  "Merge "*|"Revert "*|"fixup! "*|"squash! "*) exit 0 ;;
+esac
+
+pattern='^[a-z][a-z0-9]*(\([^)]+\))?!?: [^[:space:]].*'
+
+if ! printf '%s\n' "$subject" | LC_ALL=C grep -Eq "$pattern"; then
+  {
+    echo "commit-msg: rejected — subject does not follow Conventional Commits:"
+    echo "  $subject"
+    echo ""
+    echo "  format:   <type>(<scope>)!: <summary>   (lowercase type; scope and ! optional)"
+    echo "  example:  feat(auth): add refresh-token rotation"
+    echo "  generated subjects (Merge …, Revert …, fixup! …, squash! …) pass unchecked"
+    echo "  exceptional cases only: git commit --no-verify"
+  } >&2
+  exit 1
+fi
+exit 0

@@ -102,8 +102,11 @@ curl -s https://jordimp.net/en/ | grep -F 'google-site-verification'
    - **Expected:** `HTTP/2 200`.
 3. Coverage re-check (after Google has crawled, ≥ a few days later):
    **Sitemaps** → open the submitted entry → compare **Discovered pages**
-   against the 86-page site matrix (84 locale routes + roots; the route
-   census lives in `npm run qa:content`). Expected: no unexpected exclusions;
+   against the URL count of the submitted sitemap —
+   `curl -s https://jordimp.net/sitemap-0.xml | grep -o '<url>' | wc -l`
+   (canonical locale routes only: the splash and the redirect stubs are filtered
+   out by `src/lib/sitemap.ts`). The full page census lives in `npm run qa:content`.
+   Expected: no unexpected exclusions;
    `Pages` → **Why pages aren't indexed** shows only intentional
    `noindex`-adjacent reasons (none expected on canonical routes).
 
