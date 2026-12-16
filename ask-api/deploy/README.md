@@ -40,9 +40,12 @@ edge — home network works despite CGNAT / no NAT loopback).
 ## Idle sleep
 
 Both model servers run with `--sleep-idle-seconds 600`: after 10 minutes
-without an inference task they unload model + KV cache from RAM/VRAM
-(ask-gen ~820 MiB RSS → idle baseline; ask-embed ~224 MiB RSS + ~390 MiB
-VRAM on GPU 1 → freed) and reload on the next task.
+without an inference task they unload model + KV cache from RAM/VRAM and
+reload on the next task. Measured (2026-12-16): ask-gen RSS 820.5 → 93.5
+MiB (CPU-resident porter); ask-embed frees ~96 MiB of VRAM — the nomic
+weights + KV/compute buffers — while the ~296 MiB CUDA context stays
+resident by llama.cpp design, and host RSS barely moves because the
+weights were GPU-resident (`--n-gpu-layers 99`).
 
 - **Health polling is free** — `/health`, `/props`, `/models`, `/metrics`
   are exempt: they neither trigger a reload nor reset the idle timer, and
@@ -62,8 +65,8 @@ VRAM on GPU 1 → freed) and reload on the next task.
 Evidence after > 600 s without traffic:
 
 ```bash
-docker stats --no-stream     # ask-gen / ask-embed RSS well below the loaded baseline
-nvidia-smi -i 1              # ~390 MiB VRAM freed by ask-embed
+docker stats --no-stream     # ask-gen ~820 → ~93 MiB; ask-embed host RSS barely moves (weights are GPU-resident)
+nvidia-smi -i 1              # ~96 MiB VRAM freed by ask-embed (weights + KV; the ~296 MiB CUDA context stays resident)
 docker compose exec ask-api python -c \
   "import json,urllib.request as u; print(json.load(u.urlopen('http://ask-embed:8080/props'))['is_sleeping'])"
 curl -s http://127.0.0.1:8000/api/health | jq .status   # "ok" while both servers sleep
