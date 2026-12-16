@@ -8,6 +8,7 @@ services:
       --embeddings --pooling mean
       --ctx-size 2048 --n-gpu-layers 99
       --host 0.0.0.0 --port 8080
+      --sleep-idle-seconds 600
     volumes:
       - ${LLAMA_MODELS_DIR}:/models:ro
     environment:
@@ -27,6 +28,7 @@ services:
       -m /models/${GEN_MODEL_FILE}
       --ctx-size 4096
       --host 0.0.0.0 --port 8080
+      --sleep-idle-seconds 600
     volumes:
       - ${LLAMA_MODELS_DIR}:/models:ro
     environment:
