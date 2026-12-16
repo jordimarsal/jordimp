@@ -37,6 +37,47 @@ curl -s http://127.0.0.1:8000/api/health | jq
 `verify-public.sh` is runnable from anywhere (it goes through the Cloudflare
 edge — home network works despite CGNAT / no NAT loopback).
 
+## Idle sleep
+
+Both model servers run with `--sleep-idle-seconds 600`: after 10 minutes
+without an inference task they unload model + KV cache from RAM/VRAM
+(ask-gen ~820 MiB RSS → idle baseline; ask-embed ~224 MiB RSS + ~390 MiB
+VRAM on GPU 1 → freed) and reload on the next task.
+
+- **Health polling is free** — `/health`, `/props`, `/models`, `/metrics`
+  are exempt: they neither trigger a reload nor reset the idle timer, and
+  `/health` answers `200 {"status":"ok"}` while sleeping. The entrypoint's
+  `wait_for`, ask-api's `/api/health` pings and atalaia's external
+  monitoring never wake the models.
+- **Cold start** — the first request after idle pays the reload: ~1-3 s for
+  ask-embed (81 MB weights + CUDA re-init), ~2-5 s for ask-gen (1.2 GB from
+  NVMe) — inside the existing budgets (embed 15 s, generation 30 s, route
+  45 s). A burst keeps both servers warm for the next 10 minutes.
+- **Change the TTL** — edit `--sleep-idle-seconds` in both `command:`s of
+  `docker-compose.yml` (the value is pinned by
+  `ask-api/tests/test_deploy_compose.py`) and redeploy with
+  `docker compose up -d ask-gen ask-embed`, which recreates only the two
+  model servers — `ask-api` and `cloudflared` keep running, no re-ingest.
+
+Evidence after > 600 s without traffic:
+
+```bash
+docker stats --no-stream     # ask-gen / ask-embed RSS well below the loaded baseline
+nvidia-smi -i 1              # ~390 MiB VRAM freed by ask-embed
+docker compose exec ask-api python -c \
+  "import json,urllib.request as u; print(json.load(u.urlopen('http://ask-embed:8080/props'))['is_sleeping'])"
+curl -s http://127.0.0.1:8000/api/health | jq .status   # "ok" while both servers sleep
+```
+
+The `/props` command prints `True` while sleeping (model ports are not
+published to the host, hence `docker compose exec ask-api`; the same check
+against `http://ask-gen:8080/props` covers the generator). Polling `/health`
+of both servers from inside the ask-api container and re-reading `/props`
+still reports `is_sleeping: true` — polls neither wake the models nor reset
+the timer. One real request through the edge then wakes them and answers
+inside the route budget: `./scripts/verify-public.sh` (run from `ask-api/`)
+or `curl -s https://api.jordimp.net/api/ask -H 'Content-Type: application/json' -d '{"question":"What is CodebaseRAG?","lang":"en"}'`.
+
 ## Update the corpus
 
 ```bash

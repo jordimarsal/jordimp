@@ -87,8 +87,10 @@ curl -s localhost:8000/api/ask -H 'Content-Type: application/json' \
 Production: `deploy/docker-compose.yml` — `ask-embed` + `ask-gen`
 (llama.cpp CUDA images pinned to GPU 1), `ask-api` (non-root, ingest-then-serve
 entrypoint), `cloudflared` (outbound-only tunnel; works behind CGNAT, which is
-why this replaces the classic port-forward). Copy `deploy/.env.example` to
-`deploy/.env` and fill it in. Verify from outside with
+why this replaces the classic port-forward). After 10 min idle the model
+servers sleep (`--sleep-idle-seconds 600`, health polling never wakes them);
+the first request after idle pays a 1-5 s reload. Copy `deploy/.env.example`
+to `deploy/.env` and fill it in. Verify from outside with
 `scripts/verify-public.sh` (DNS + health + real ask + check-host.net proof).
 
 ## Eval gate
